@@ -151,6 +151,8 @@ struct SettingsView: View {
                     .fixedSize(horizontal: false, vertical: true)
             }
 
+            chatGPTVoiceConnection
+
             Grid(alignment: .leadingFirstTextBaseline, horizontalSpacing: 12, verticalSpacing: 9) {
                 GridRow {
                     Text("Gemini APIキー")
@@ -200,6 +202,7 @@ struct SettingsView: View {
                 } label: {
                     Label("接続テスト", systemImage: "antenna.radiowaves.left.and.right")
                 }
+                .disabled(voiceInput.chatGPTBusy)
                 Button {
                     voiceInput.requestMicrophonePermission()
                 } label: {
@@ -209,7 +212,8 @@ struct SettingsView: View {
                     Text(result)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                        .lineLimit(2)
+                        .textSelection(.enabled)
+                        .fixedSize(horizontal: false, vertical: true)
                 }
             }
             .buttonStyle(.bordered)
@@ -218,7 +222,55 @@ struct SettingsView: View {
         }
     }
 
+    private var chatGPTVoiceConnection: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            Text("ChatGPT接続（音声入力の整え専用）")
+                .font(.system(size: 12, weight: .semibold))
+            Toggle("音声入力の整えにChatGPTを使う", isOn: $voiceInput.chatGPTSelected)
+                .disabled(voiceInput.chatGPTBusy)
+            if !voiceInput.chatGPTSnapshot.accounts.isEmpty {
+                Picker("アカウント", selection: Binding(
+                    get: { voiceInput.chatGPTSnapshot.selectedID ?? "" },
+                    set: { voiceInput.selectChatGPTAccount($0) }
+                )) {
+                    ForEach(voiceInput.chatGPTSnapshot.accounts) { account in
+                        Text(account.label + (account.connected ? "" : "（切断済み）")).tag(account.id)
+                    }
+                }
+                .disabled(voiceInput.chatGPTBusy)
+            }
+            Text(voiceInput.chatGPTStatus)
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            HStack {
+                Button(voiceInput.chatGPTSnapshot.selectedID == nil ? "ChatGPTで続ける" : "ChatGPTに再接続") {
+                    voiceInput.connectChatGPT()
+                }
+                .disabled(voiceInput.chatGPTBusy)
+                if voiceInput.chatGPTSnapshot.selectedID != nil {
+                    Button("別のアカウントを追加") { voiceInput.connectChatGPT(addAccount: true) }
+                        .disabled(voiceInput.chatGPTBusy)
+                    Button("切断") { voiceInput.disconnectChatGPT() }
+                        .disabled(voiceInput.chatGPTBusy || !voiceInput.chatGPTSnapshot.connected)
+                }
+                if voiceInput.chatGPTBusy {
+                    Button("キャンセル") { voiceInput.cancelChatGPTConnection() }
+                }
+            }
+            .buttonStyle(.bordered)
+            Text("ChatGPTプランで文字起こし後のテキストを整えます。録音音声は送りません。下の文脈送信がオンなら入力欄周辺の文脈も送ります。返信生成・フォーム入力は従来の接続を使います。")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+        .onAppear { voiceInput.refreshChatGPTStatus() }
+    }
+
     private var cleanupRouteNote: String {
+        if voiceInput.chatGPTSelected {
+            return "整えは選択中のChatGPTアカウントに送ります。接続・利用に失敗した場合は生テキストを保持します。別プロバイダへの自動切替はありません。"
+        }
         if controller.hasClaudeAPIKey {
             return "整えは Claude API で直接行います。Gemini APIキーは Claude APIキーとAIプロキシがどちらも未設定のときだけ使用します。"
         }
@@ -234,7 +286,7 @@ struct SettingsView: View {
                 .font(.system(size: 13, weight: .semibold))
                 .foregroundStyle(.secondary)
 
-            Text("返信生成・フォーム入力・音声入力の整えは、ここで設定した自分の Claude APIキーで直接 Claude API を呼びます。キーはキーチェーンにだけ保存します。")
+            Text("返信生成・フォーム入力は自分の Claude APIキーで直接 Claude API を呼びます。音声入力の整えも、ChatGPTを選択していなければこの接続を使います。キーはキーチェーンにだけ保存します。")
                 .font(.system(size: 11))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
@@ -275,6 +327,7 @@ struct SettingsView: View {
                 } label: {
                     Label("接続テスト", systemImage: "antenna.radiowaves.left.and.right")
                 }
+                .disabled(voiceInput.chatGPTBusy)
                 if let result = controller.claudeConnectionTestResult {
                     Text(result)
                         .font(.system(size: 11))
