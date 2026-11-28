@@ -92,9 +92,16 @@ public final class EscapeKeyMonitor: @unchecked Sendable {
         }
 
         guard EventTapRunLoop.shared.add(source) else {
-            _ = EventTapRunLoop.shared.remove(source)
-            CFMachPortInvalidate(tap)
-            unmanaged.release()
+            // The add block may still be queued: release only after the matching
+            // removal has run on the tap thread.
+            let release = {
+                CFMachPortInvalidate(tap)
+                unmanaged.release()
+            }
+            if !EventTapRunLoop.shared.remove(source, completion: release),
+               !EventTapRunLoop.shared.isAvailable {
+                release()
+            }
             lock.lock()
             self.onCancel = nil
             lock.unlock()
@@ -121,24 +128,36 @@ public final class EscapeKeyMonitor: @unchecked Sendable {
         onCancel = nil
         lock.unlock()
 
-        if let tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-        if let tap {
-            CFMachPortInvalidate(tap)
-        }
-        if let source {
-            let release = {
-                if let userInfo {
-                    Unmanaged<EscapeKeyMonitor>.fromOpaque(userInfo).release()
-                }
+        let release = {
+            if let userInfo {
+                Unmanaged<EscapeKeyMonitor>.fromOpaque(userInfo).release()
             }
-            let removed = EventTapRunLoop.shared.remove(source, completion: release)
-            if !removed && !EventTapRunLoop.shared.isAvailable {
-                release()
+        }
+        guard tap != nil || source != nil else {
+            release()
+            return
+        }
+        guard EventTapRunLoop.shared.isAvailable else {
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                CFMachPortInvalidate(tap)
             }
-        } else if let userInfo {
-            Unmanaged<EscapeKeyMonitor>.fromOpaque(userInfo).release()
+            release()
+            return
+        }
+        // Disable, detach, invalidate and release on the tap thread, which is the
+        // only thread that runs this tap's callback.
+        _ = EventTapRunLoop.shared.performAndWait { loop in
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+            }
+            if let source {
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+            }
+            if let tap {
+                CFMachPortInvalidate(tap)
+            }
+            release()
         }
     }
 

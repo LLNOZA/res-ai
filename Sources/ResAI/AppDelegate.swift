@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastHotKeyRecoveryDescription = "未実行"
     private var hotKeyRegistrationError: String?
     private var mayRetryMissingRegistration = true
+    /// Secure-input end, wake and unlock often fire together. Coalesce them into a
+    /// single recreate pass instead of tearing every tap down several times in a row.
+    private var pendingRecreateTask: Task<Void, Never>?
+    private var pendingRecreateReasons: [String] = []
     private var hotKeysSuspendedForRecording = false
     private var voiceMenuItem: NSMenuItem?
     private var modeMenuItems: [NSMenuItem] = []
@@ -288,6 +292,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func repairHotKeys(reason: String, forceRecreate: Bool = false) {
+        if forceRecreate {
+            if !pendingRecreateReasons.contains(reason) {
+                pendingRecreateReasons.append(reason)
+            }
+            pendingRecreateTask?.cancel()
+            pendingRecreateTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard let self, !Task.isCancelled else { return }
+                let reasons = self.pendingRecreateReasons.joined(separator: "+")
+                self.pendingRecreateReasons.removeAll()
+                self.pendingRecreateTask = nil
+                self.performHotKeyRepair(reason: reasons, forceRecreate: true)
+            }
+            return
+        }
+        performHotKeyRepair(reason: reason, forceRecreate: false)
+    }
+
+    private func performHotKeyRepair(reason: String, forceRecreate: Bool) {
         guard controller.hotKeyPermissionsAreGranted else {
             lastHotKeyRecoveryDescription = "権限待ち"
             AppLog.write("hotkey repair deferred reason=\(reason) keyboard-permissions")

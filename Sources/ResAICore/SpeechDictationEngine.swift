@@ -156,6 +156,8 @@ public enum MicrophonePermission {
 @MainActor
 public final class SpeechAnalyzerDictationEngine: SpeechDictating {
     public let engineName = "SpeechAnalyzer"
+    /// Post-roll kept after the stop request so the final syllable is captured.
+    static let stopTailMilliseconds = 180
     public private(set) var isRunning = false
     public var isReady: Bool {
         !isRunning
@@ -303,6 +305,14 @@ public final class SpeechAnalyzerDictationEngine: SpeechDictating {
 
     public func stop() async throws -> DictationTranscript {
         guard isRunning else { throw SpeechDictationError.notRunning }
+        // Keep the microphone open briefly after the key is released. People often
+        // release the key on the last syllable, and removing the tap immediately
+        // drops the render chunk that is still in flight.
+        let generationAtStop = sessionGeneration
+        try? await Task.sleep(for: .milliseconds(Self.stopTailMilliseconds))
+        guard isRunning, sessionGeneration == generationAtStop else {
+            throw SpeechDictationError.notRunning
+        }
         // Invalidate any start task that is still waiting for analyzer setup.
         // The stop path below will perform the bounded teardown instead.
         startAttemptID &+= 1
