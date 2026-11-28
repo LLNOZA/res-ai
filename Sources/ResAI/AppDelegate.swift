@@ -237,12 +237,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let keyLivenessMonitor {
             NSEvent.removeMonitor(keyLivenessMonitor)
         }
-        keyLivenessMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+        let handler: @Sendable (NSEvent) -> Void = { [weak self] event in
             guard !SyntheticEventMarker.isSynthetic(event.cgEvent) else { return }
             Task { @MainActor in
                 self?.lastMonitorKeyAt = ProcessInfo.processInfo.systemUptime
             }
         }
+        keyLivenessMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown], handler: handler)
     }
 
     private func evaluateHotKeyHealth(reason: String) {
