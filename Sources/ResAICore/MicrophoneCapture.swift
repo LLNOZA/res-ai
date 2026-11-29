@@ -155,10 +155,8 @@ final class MicrophoneCapture: AudioCapturing {
             replaceEngine()
         }
 
-        audioEngine.prepare()
         if formatCheck() == .mismatch {
             replaceEngine()
-            audioEngine.prepare()
         }
         switch formatCheck() {
         case .ok:
