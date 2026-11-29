@@ -133,7 +133,7 @@ struct SettingsView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
 
             Toggle("AI で整える", isOn: $voiceInput.settings.cleanupEnabled)
                 .help("入力は先に生テキストで行い、整った文が返ってきたら自分が入れた部分だけ差し替えます。オフなら端末内だけで完結します。")
@@ -144,7 +144,7 @@ struct SettingsView: View {
                         Text(style.displayName).tag(style)
                     }
                 }
-                .pickerStyle(.segmented)
+                .pickerStyle(.menu)
                 Text(voiceInput.settings.cleanupStyle.help)
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
@@ -182,7 +182,7 @@ struct SettingsView: View {
                         Text("English (US)").tag("en_US")
                     }
                     .labelsHidden()
-                    .pickerStyle(.segmented)
+                    .pickerStyle(.menu)
                     .frame(maxWidth: 240)
                 }
             }
@@ -430,14 +430,14 @@ struct SettingsView: View {
                     Text(mode.displayName).tag(mode)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
 
             Picker("返信言語", selection: $controller.rewriteLanguage) {
                 ForEach(RewriteLanguage.allCases) { language in
                     Text(language.displayName).tag(language)
                 }
             }
-            .pickerStyle(.segmented)
+            .pickerStyle(.menu)
         }
     }
 
