@@ -41,10 +41,10 @@ public final class KeyboardSwapGuard: @unchecked Sendable {
         firstTrigger = nil
         lock.unlock()
 
-        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+        monitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { @Sendable [weak self] event in
             self?.note(event)
         }
-        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { [weak self] event in
+        localMonitor = NSEvent.addLocalMonitorForEvents(matching: [.keyDown, .leftMouseDown]) { @Sendable [weak self] event in
             self?.note(event)
             return event
         }
