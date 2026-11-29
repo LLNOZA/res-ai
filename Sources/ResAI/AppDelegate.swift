@@ -27,6 +27,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var lastHotKeyRecoveryDescription = "未実行"
     private var hotKeyRegistrationError: String?
     private var mayRetryMissingRegistration = true
+    /// Secure-input end, wake and unlock often fire together. Coalesce them into a
+    /// single recreate pass instead of tearing every tap down several times in a row.
+    private var pendingRecreateTask: Task<Void, Never>?
+    private var pendingRecreateReasons: [String] = []
     private var hotKeysSuspendedForRecording = false
     private var voiceMenuItem: NSMenuItem?
     private var modeMenuItems: [NSMenuItem] = []
@@ -46,6 +50,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var appliedMenuBarIconEnabled: Bool?
     private var didWarnMenuBarIconHidden = false
     private var showingFloatingButtonForNotch = false
+    private var diagnosticsRecorder: MetricKitDiagnosticsRecorder?
 
     private var currentHotKeyManagers: [(String, GlobalHotKeyManager?)] {
         [
@@ -95,7 +100,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        AppLog.write("app launched")
+        // Version and signer decide whether existing permission grants still apply,
+        // so record them with every launch for diagnosis from the log alone.
+        AppLog.write("app launched version=\(AppVersionInfo.version) build=\(AppVersionInfo.build) os=\(AppVersionInfo.operatingSystem) model=\(AppVersionInfo.hardwareModel) speech=\(SpeechDictationEngineFactory.engineName) \(controller.signingIdentity.logDescription) path=\(Bundle.main.bundlePath)")
+        controller.logSigningIdentityChangeSinceLastLaunch()
+        startCrashDiagnostics()
         configureControllerCallbacks()
         if controller.hotKeyPermissionsAreGranted {
             configureHotKey()
@@ -116,6 +125,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startKeyLivenessMonitor()
         startHotKeyWatchdog()
         secureInputWasActive = GlobalHotKeyManager.isSecureInputActive
+    }
+
+    /// Logs how the previous run ended and starts saving MetricKit crash/hang reports.
+    private func startCrashDiagnostics() {
+        let previous = SessionExitTracker(defaults: controller.environment.defaults)
+            .beginSession(version: "\(AppVersionInfo.version) (\(AppVersionInfo.build))")
+        AppLog.write(SessionExitTracker.logLine(for: previous))
+        let recorder = MetricKitDiagnosticsRecorder(
+            directory: AppLog.logDirectory.appendingPathComponent("diagnostics")
+        )
+        recorder.start()
+        diagnosticsRecorder = recorder
     }
 
     /// Global shortcuts can die silently in two ways: macOS switches an event tap off
@@ -219,12 +240,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         if let keyLivenessMonitor {
             NSEvent.removeMonitor(keyLivenessMonitor)
         }
-        keyLivenessMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown]) { [weak self] event in
+        let handler: @Sendable (NSEvent) -> Void = { [weak self] event in
             guard !SyntheticEventMarker.isSynthetic(event.cgEvent) else { return }
             Task { @MainActor in
                 self?.lastMonitorKeyAt = ProcessInfo.processInfo.systemUptime
             }
         }
+        keyLivenessMonitor = NSEvent.addGlobalMonitorForEvents(matching: [.keyDown], handler: handler)
     }
 
     private func evaluateHotKeyHealth(reason: String) {
@@ -274,6 +296,25 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     private func repairHotKeys(reason: String, forceRecreate: Bool = false) {
+        if forceRecreate {
+            if !pendingRecreateReasons.contains(reason) {
+                pendingRecreateReasons.append(reason)
+            }
+            pendingRecreateTask?.cancel()
+            pendingRecreateTask = Task { @MainActor [weak self] in
+                try? await Task.sleep(for: .milliseconds(400))
+                guard let self, !Task.isCancelled else { return }
+                let reasons = self.pendingRecreateReasons.joined(separator: "+")
+                self.pendingRecreateReasons.removeAll()
+                self.pendingRecreateTask = nil
+                self.performHotKeyRepair(reason: reasons, forceRecreate: true)
+            }
+            return
+        }
+        performHotKeyRepair(reason: reason, forceRecreate: false)
+    }
+
+    private func performHotKeyRepair(reason: String, forceRecreate: Bool) {
         guard controller.hotKeyPermissionsAreGranted else {
             lastHotKeyRecoveryDescription = "権限待ち"
             AppLog.write("hotkey repair deferred reason=\(reason) keyboard-permissions")
@@ -350,6 +391,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             manager?.unregister()
         }
         controller.shutDown()
+        diagnosticsRecorder?.stop()
+        SessionExitTracker(defaults: controller.environment.defaults).endSession()
+        AppLog.write("app terminating normally")
         AppLog.flushSync()
     }
 
@@ -949,7 +993,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     }
 
     @objc private func clearClipboardHistory() {
-        AppLog.write("clipboard history cleared")
+        AppLog.write("clipboard history clear selected from quick menu")
         controller.clearClipboardHistory()
     }
 
@@ -999,7 +1043,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openSettings() {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(controller: controller)
+            settingsWindowController = SettingsWindowController(controller: controller) { [weak self] closed in
+                guard let self, self.settingsWindowController === closed else { return }
+                self.settingsWindowController = nil
+            }
         }
         settingsWindowController?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)

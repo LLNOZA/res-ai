@@ -19,6 +19,19 @@ final class VoiceInputController: ObservableObject {
     @Published private(set) var isListening = false
     @Published private(set) var lastConnectionTestResult: String?
 
+    @Published var chatGPTSelected: Bool {
+        didSet {
+            environment.defaults.set(chatGPTSelected, forKey: "voice.chatGPTSelected")
+            cancelPendingCleanups()
+            lastConnectionTestResult = nil
+        }
+    }
+    @Published private(set) var chatGPTSnapshot = ChatGPTConnectionSnapshot()
+    @Published private(set) var chatGPTBusy = false
+    @Published private(set) var chatGPTStatus = "未接続"
+    private let chatGPTAccounts: ChatGPTAccountStore
+    private var chatGPTTask: Task<Void, Never>?
+
     var onHUDMessage: ((HUDMessage) -> Void)?
     var onStatusChange: ((String) -> Void)?
     var onHideHUD: (() -> Void)?
@@ -42,6 +55,7 @@ final class VoiceInputController: ObservableObject {
     private let reader: AccessibilityReader
     private let replacer: TextReplacer
     private let permissionManager: AccessibilityPermissionManager
+    private let environment: AppEnvironment
     private let proxyConfigProvider: () -> VertexAIConfig
     private let claudeAPIKeyProvider: () -> String?
     private var phase: Phase = .idle
@@ -82,19 +96,27 @@ final class VoiceInputController: ObservableObject {
         permissionManager: AccessibilityPermissionManager,
         voicePill: VoicePillController = VoicePillController(),
         engine: (any SpeechDictating)? = nil,
-        proxyConfigProvider: @escaping () -> VertexAIConfig = { VertexAIConfig.load() },
-        claudeAPIKeyProvider: @escaping () -> String? = { ClaudeAPIKeyStore.load() }
+        proxyConfigProvider: (() -> VertexAIConfig)? = nil,
+        claudeAPIKeyProvider: (() -> String?)? = nil,
+        environment: AppEnvironment = .current
     ) {
+        let defaults = environment.defaults
+        let secretStore = environment.secretStore
+        self.chatGPTAccounts = ChatGPTAccountStore(secretStore: secretStore)
+        self.chatGPTSelected = defaults.bool(forKey: "voice.chatGPTSelected")
         self.reader = reader
         self.replacer = replacer
         self.permissionManager = permissionManager
-        self.proxyConfigProvider = proxyConfigProvider
-        self.claudeAPIKeyProvider = claudeAPIKeyProvider
+        self.environment = environment
+        self.proxyConfigProvider = proxyConfigProvider ?? {
+            VertexAIConfig.load(defaults: defaults, secretStore: secretStore)
+        }
+        self.claudeAPIKeyProvider = claudeAPIKeyProvider ?? { ClaudeAPIKeyStore.load(secretStore: secretStore) }
         self.voicePill = voicePill
         self.engine = engine ?? SpeechDictationEngineFactory.make()
-        self.settings = VoiceInputSettings.load()
-        self.dictionary = UserDictionary.load()
-        self.geminiAPIKey = GeminiAPIKeyStore.load() ?? ""
+        self.settings = VoiceInputSettings.load(defaults: defaults)
+        self.dictionary = UserDictionary.load(defaults: defaults)
+        self.geminiAPIKey = GeminiAPIKeyStore.load(secretStore: secretStore) ?? ""
     }
 
     var isSupported: Bool {
@@ -110,7 +132,7 @@ final class VoiceInputController: ObservableObject {
     }
 
     var cleanupRoute: DictationCleanupRoute {
-        .select(config: proxyConfigProvider(), hasClaudeKey: hasClaudeKey, hasGeminiKey: hasGeminiKey)
+        .select(config: proxyConfigProvider(), hasClaudeKey: hasClaudeKey, chatGPTSelected: chatGPTSelected, hasGeminiKey: hasGeminiKey)
     }
 
     /// Downloads/reserves the on-device model ahead of the first press so start is near-instant.
@@ -551,6 +573,10 @@ final class VoiceInputController: ObservableObject {
             } catch {
                 AppLog.write("voice cleanup skipped elapsedMs=\(Int(Date().timeIntervalSince(cleanupStart) * 1000)): \(error.localizedDescription)")
                 guard !Task.isCancelled, self.cleanupSessionID == sessionID else { return }
+                if self.chatGPTSelected {
+                    if let snapshot = try? self.chatGPTAccounts.snapshot() { self.chatGPTSnapshot = snapshot }
+                    self.chatGPTStatus = self.chatGPTMessage(error)
+                }
                 let decision = self.cleanupDecision(for: insertionID)
                 if !decision.isBackground {
                     self.finishWithoutCleanup(rawText: rawText)
@@ -748,6 +774,8 @@ final class VoiceInputController: ObservableObject {
         return DictationCleanupRouter(
             config: config,
             claudeCleaner: makeClaudeCleaner(),
+            chatGPTSelected: chatGPTSelected,
+            chatGPTCleaner: ChatGPTDictationCleaner(accounts: chatGPTAccounts),
             proxyCleaner: ProxyDictationCleaner(client: CloudRunProxyClient(configProvider: { config })),
             geminiCleaner: makeGeminiCleaner()
         )
@@ -777,10 +805,13 @@ final class VoiceInputController: ObservableObject {
     // MARK: - Settings
 
     func saveSettings() {
-        settings.save()
-        dictionary.save()
+        settings.save(defaults: environment.defaults)
+        dictionary.save(defaults: environment.defaults)
         do {
-            try GeminiAPIKeyStore.save(geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines))
+            try GeminiAPIKeyStore.save(
+                geminiAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                secretStore: environment.secretStore
+            )
         } catch {
             AppLog.write("gemini key save failed: \(error.localizedDescription)")
         }
@@ -792,23 +823,128 @@ final class VoiceInputController: ObservableObject {
 
     func addVocabulary(_ raw: String) {
         dictionary.addVocabulary(raw)
-        dictionary.save()
+        dictionary.save(defaults: environment.defaults)
     }
 
     func removeDictionaryEntries(ids: Set<UUID>) {
         dictionary.entries.removeAll { ids.contains($0.id) }
-        dictionary.save()
+        dictionary.save(defaults: environment.defaults)
     }
 
     func testCleanupConnection() {
         let config = proxyConfigProvider()
-        switch DictationCleanupRoute.select(config: config, hasClaudeKey: hasClaudeKey, hasGeminiKey: hasGeminiKey) {
+        switch cleanupRoute {
+        case .chatGPT:
+            testChatGPTCleanup()
         case .claude:
             testClaudeConnection()
         case .proxy:
             testProxyCleanupConnection(config: config)
         case .gemini, .none:
             testGeminiConnection()
+        }
+    }
+
+    func refreshChatGPTStatus() {
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            do {
+                chatGPTSnapshot = try chatGPTAccounts.snapshot()
+                if !chatGPTBusy { chatGPTStatus = chatGPTSnapshot.connected ? "本人確認済み・整えの利用可否は接続テストで確認" : "未接続" }
+            } catch { chatGPTStatus = "接続情報を読み込めません。再接続してください。" }
+        }
+    }
+
+    func connectChatGPT(addAccount: Bool = false) {
+        guard !chatGPTBusy else { return }
+        // Only an explicit connection operation changes the legacy provider preference.
+        // If sign-in fails or is cancelled, restore the previous choice so a single
+        // aborted attempt cannot leave cleanup routed to an unconnected ChatGPT.
+        let previousSelection = chatGPTSelected
+        chatGPTSelected = true
+        chatGPTBusy = true
+        chatGPTStatus = "ブラウザでChatGPTにログインしてください"
+        chatGPTTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { chatGPTBusy = false; chatGPTTask = nil }
+            do {
+                try await chatGPTAccounts.signIn(addAccount: addAccount) { url in
+                    await MainActor.run { self.environment.openURL(url) }
+                }
+                chatGPTSnapshot = try chatGPTAccounts.snapshot()
+                chatGPTStatus = "本人確認済み・接続テストで整えを確認してください"
+            } catch {
+                chatGPTStatus = chatGPTMessage(error)
+                let connected = (try? chatGPTAccounts.snapshot())?.connected ?? false
+                if !connected { chatGPTSelected = previousSelection }
+            }
+        }
+    }
+
+    func cancelChatGPTConnection() {
+        chatGPTTask?.cancel()
+        Task { await chatGPTAccounts.cancelSignIn() }
+    }
+
+    func disconnectChatGPT() {
+        guard !chatGPTBusy else { return }
+        cancelPendingCleanups()
+        chatGPTBusy = true
+        chatGPTStatus = "ChatGPTセッションを切断しています..."
+        lastConnectionTestResult = nil
+        chatGPTTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { chatGPTBusy = false; chatGPTTask = nil }
+            do {
+                try await chatGPTAccounts.disconnect()
+                // Disconnecting ends ChatGPT use; return cleanup to the regular route.
+                chatGPTSelected = false
+                chatGPTStatus = "切断済み・音声入力の整えは従来の接続に戻しました"
+            } catch { chatGPTStatus = chatGPTMessage(error) }
+            if let snapshot = try? chatGPTAccounts.snapshot() { chatGPTSnapshot = snapshot }
+        }
+    }
+
+    func selectChatGPTAccount(_ clientID: String) {
+        guard !chatGPTBusy else { return }
+        cancelPendingCleanups()
+        lastConnectionTestResult = nil
+        chatGPTBusy = true
+        Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { chatGPTBusy = false }
+            do {
+                try await chatGPTAccounts.select(clientID)
+                chatGPTSnapshot = try chatGPTAccounts.snapshot()
+                chatGPTStatus = chatGPTSnapshot.connected ? "本人確認済み・接続テストで整えを確認してください" : "再接続してください"
+                chatGPTSelected = true
+            } catch { chatGPTStatus = chatGPTMessage(error) }
+        }
+    }
+
+    private func chatGPTMessage(_ error: Error) -> String {
+        if let error = error as? ChatGPTConnectionError { return error.localizedDescription }
+        if error is CancellationError { return "キャンセルしました" }
+        return "ChatGPT接続を確認できません。再接続または時間を置いて再試行してください。"
+    }
+
+    private func testChatGPTCleanup() {
+        guard !chatGPTBusy else { return }
+        chatGPTBusy = true
+        lastConnectionTestResult = "ChatGPTで定型文を整えています..."
+        chatGPTTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer { chatGPTBusy = false; chatGPTTask = nil }
+            let sample = "えっと、明日の打ち合わせは、あの、午後3時でお願いします。"
+            let request = DictationCleanupRequest(rawText: sample,
+                appInfo: AppInfo(name: "ResponseAi接続テスト", bundleIdentifier: nil, processIdentifier: nil))
+            do {
+                chatGPTAccounts.retryUsage()
+                let result = try await ChatGPTDictationCleaner(accounts: chatGPTAccounts).cleanupWithModel(request, timeout: 30)
+                guard chatGPTSelected, !Task.isCancelled else { return }
+                lastConnectionTestResult = "整え利用OK（\(result.model)）\n入力: \(sample)\n結果: \(result.text)"
+            } catch { lastConnectionTestResult = chatGPTMessage(error) }
+            if let snapshot = try? chatGPTAccounts.snapshot() { chatGPTSnapshot = snapshot }
         }
     }
 
@@ -897,6 +1033,8 @@ final class VoiceInputController: ObservableObject {
 
     private var cleanupReadinessLine: String {
         switch cleanupRoute {
+        case .chatGPT:
+            chatGPTSnapshot.connected ? "ChatGPT認証済み（整えは接続テストで確認）" : "ChatGPT未接続（生テキストを保持）"
         case .claude:
             "OK AI整え（Claude API 直接）"
         case .proxy:
@@ -997,6 +1135,7 @@ final class VoiceInputController: ObservableObject {
 
     private func handleEngineError(_ error: Error, sessionID: VoiceSessionID) {
         guard activeSessionID == sessionID else { return }
+        AppLog.write("voice engine error engine=\(engine.engineName): \(error.localizedDescription)")
         contextCaptureTask?.cancel()
         if case .listening = phase {
             presentVoiceError(error)
@@ -1031,14 +1170,14 @@ final class VoiceInputController: ObservableObject {
             "x-apple.systempreferences:com.apple.settings.PrivacySecurity.extension?Privacy_Microphone"
         ]
         for urlString in urls {
-            if let url = URL(string: urlString), NSWorkspace.shared.open(url) {
+            if let url = URL(string: urlString), environment.openURL(url) {
                 return
             }
         }
     }
 
     private func copyToClipboard(_ text: String) {
-        let pasteboard = NSPasteboard.general
+        let pasteboard = environment.pasteboard
         pasteboard.clearContents()
         pasteboard.setString(text, forType: .string)
     }

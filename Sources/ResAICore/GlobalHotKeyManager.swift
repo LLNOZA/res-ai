@@ -134,7 +134,10 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     }
 
     public func register(keyCode: UInt32, modifiers: UInt32, id: UInt32 = 1) throws {
-        unregister()
+        lock.lock()
+        storedRegistration = .key(code: keyCode, modifiers: modifiers)
+        lock.unlock()
+        guard teardownTap() else { throw HotKeyError.eventTapRunLoopUnavailable }
 
         isModifierChordMode = false
         resetStateOnCurrentThread()
@@ -146,12 +149,14 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             mask |= CGEventMask(1 << CGEventType.keyUp.rawValue)
         }
         try installTap(mask: mask)
-        storedRegistration = .key(code: keyCode, modifiers: modifiers)
     }
 
     /// Modifier-only chord such as `fn + ⌘` or `⌃`. `flagsChanged` is never swallowed.
     public func register(modifierChord flags: CGEventFlags, id _: UInt32 = 1) throws {
-        unregister()
+        lock.lock()
+        storedRegistration = .chord(flags)
+        lock.unlock()
+        guard teardownTap() else { throw HotKeyError.eventTapRunLoopUnavailable }
         prepareModifierChord(flags)
 
         let mask = CGEventMask(1 << CGEventType.flagsChanged.rawValue)
@@ -161,7 +166,6 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
             | CGEventMask(1 << CGEventType.rightMouseDown.rawValue)
             | CGEventMask(1 << CGEventType.otherMouseDown.rawValue)
         try installTap(mask: mask)
-        storedRegistration = .chord(flags)
     }
 
     /// Detector state for `register(modifierChord:)`; internal so tests can
@@ -274,11 +278,12 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
         }
 
         guard EventTapRunLoop.shared.add(source) else {
-            CFMachPortInvalidate(tap)
             // The add block may still be queued. Queue its matching removal before
             // releasing the retained manager: a late run-loop wake can otherwise run
-            // the add block (or a callback) after this branch has returned.
+            // the add block (or a callback) after this branch has returned. Invalidate
+            // on the tap thread too, after the source is detached.
             let release = {
+                CFMachPortInvalidate(tap)
                 unmanaged.release()
             }
             let removed = EventTapRunLoop.shared.remove(source, completion: release)
@@ -517,7 +522,10 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
     /// After Secure Keyboard Entry, sleep/wake, or a lock screen, `tapIsEnabled` can
     /// stay true while the tap no longer delivers events. Re-enable is not enough.
     public func recreateTap() throws {
-        switch storedRegistration {
+        lock.lock()
+        let registration = storedRegistration
+        lock.unlock()
+        switch registration {
         case .key(let code, let modifiers):
             try register(keyCode: code, modifiers: modifiers)
         case .chord(let flags):
@@ -536,47 +544,62 @@ public final class GlobalHotKeyManager: @unchecked Sendable {
 
     public func unregister() {
         lock.lock()
+        storedRegistration = nil
+        lock.unlock()
+        _ = teardownTap()
+    }
+
+    /// Detach the current tap. Disable, invalidate, source removal and the
+    /// retained-object release all run on the event-tap thread, which is the only
+    /// thread that runs tap callbacks — so the port is never invalidated while a
+    /// callback for it is in flight. Returns false when the tap thread did not
+    /// confirm the removal in time; callers must then not mutate matching state.
+    @discardableResult
+    private func teardownTap() -> Bool {
+        lock.lock()
         let tap = eventTap
         let source = runLoopSource
         let userInfo = retainedUserInfo
         eventTap = nil
         runLoopSource = nil
         retainedUserInfo = nil
-        storedRegistration = nil
         lock.unlock()
 
-        if let tap {
-            CGEvent.tapEnable(tap: tap, enable: false)
-        }
-
-        if let tap {
-            CFMachPortInvalidate(tap)
-        }
-
-        if let source {
-            // Reset and release on the tap thread. If the thread does not respond
-            // before the finite wait expires, the queued completion still owns the
-            // release and prevents a use-after-free.
-            let release = {
-                if let userInfo {
-                    Unmanaged<GlobalHotKeyManager>.fromOpaque(userInfo).release()
-                }
-            }
-            let removed = EventTapRunLoop.shared.remove(
-                source,
-                beforeRemove: { [weak self] in self?.resetStateFromTapThread() },
-                completion: release
-            )
-            if !removed && !EventTapRunLoop.shared.isAvailable {
-                // No callback can be running when the helper loop never came up;
-                // complete the retained-object release locally.
-                release()
-            }
-        } else {
-            resetStateOnCurrentThread()
+        let release = {
             if let userInfo {
                 Unmanaged<GlobalHotKeyManager>.fromOpaque(userInfo).release()
             }
+        }
+
+        guard tap != nil || source != nil else {
+            resetStateOnCurrentThread()
+            release()
+            return true
+        }
+
+        guard EventTapRunLoop.shared.isAvailable else {
+            // The helper loop never came up, so no callback can be running.
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+                CFMachPortInvalidate(tap)
+            }
+            resetStateOnCurrentThread()
+            release()
+            return true
+        }
+
+        return EventTapRunLoop.shared.performAndWait { [weak self] loop in
+            if let tap {
+                CGEvent.tapEnable(tap: tap, enable: false)
+            }
+            if let source {
+                CFRunLoopRemoveSource(loop, source, .commonModes)
+            }
+            if let tap {
+                CFMachPortInvalidate(tap)
+            }
+            self?.resetStateFromTapThread()
+            release()
         }
     }
 
