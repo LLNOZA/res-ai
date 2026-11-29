@@ -144,10 +144,12 @@ final class ClipboardHistoryStore: ObservableObject {
         return true
     }
 
-    private func pollPasteboard() {
-        let previousCount = items.count
-        items.removeAll { !ClipboardHistoryPolicy.isRetained(copiedAt: $0.copiedAt) }
-        if previousCount != items.count { schedulePersist() }
+    func pollPasteboard() {
+        // Mutating a @Published array publishes even when nothing is removed; this runs every 0.8s.
+        if items.contains(where: { !ClipboardHistoryPolicy.isRetained(copiedAt: $0.copiedAt) }) {
+            items.removeAll { !ClipboardHistoryPolicy.isRetained(copiedAt: $0.copiedAt) }
+            schedulePersist()
+        }
         guard isEnabled else {
             lastChangeCount = pasteboard.changeCount
             return

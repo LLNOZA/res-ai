@@ -1,4 +1,5 @@
 import AppKit
+import Combine
 import XCTest
 @testable import ResponseAi
 
@@ -150,6 +151,30 @@ final class ClipboardHistoryStoreTests: XCTestCase {
         let store = ClipboardHistoryStore(pasteboard: pasteboard, defaults: defaults)
         XCTAssertTrue(store.items.isEmpty)
         XCTAssertEqual(defaults.data(forKey: "clipboardHistory.items.v1.unreadable"), garbage)
+    }
+
+    @MainActor
+    func testIdlePollDoesNotPublish() throws {
+        let (pasteboard, defaults, cleanup) = try makeIsolatedState()
+        defer { cleanup() }
+        pasteboard.setString("first", forType: .string)
+        let store = ClipboardHistoryStore(pasteboard: pasteboard, defaults: defaults)
+        store.startMonitoring()
+        defer { store.stopMonitoring() }
+        XCTAssertEqual(store.items.count, 1)
+
+        var publishCount = 0
+        let subscription = store.objectWillChange.sink { _ in publishCount += 1 }
+        defer { subscription.cancel() }
+        store.pollPasteboard()
+        store.pollPasteboard()
+        XCTAssertEqual(publishCount, 0, "an unchanged clipboard must not re-render observers")
+
+        pasteboard.clearContents()
+        pasteboard.setString("second", forType: .string)
+        store.pollPasteboard()
+        XCTAssertGreaterThan(publishCount, 0)
+        XCTAssertEqual(store.items.first?.text, "second")
     }
 
     @MainActor

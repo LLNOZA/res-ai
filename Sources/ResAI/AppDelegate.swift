@@ -1040,7 +1040,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     @objc private func openSettings() {
         if settingsWindowController == nil {
-            settingsWindowController = SettingsWindowController(controller: controller)
+            settingsWindowController = SettingsWindowController(controller: controller) { [weak self] closed in
+                guard let self, self.settingsWindowController === closed else { return }
+                self.settingsWindowController = nil
+            }
         }
         settingsWindowController?.showWindow(nil)
         NSApp.activate(ignoringOtherApps: true)
