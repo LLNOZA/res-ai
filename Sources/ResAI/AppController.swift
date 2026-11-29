@@ -1157,6 +1157,11 @@ final class AppController: ObservableObject {
         }
     }
 
+    /// Recording, dictation, a cleanup or a shortcut operation is in progress.
+    var isBusyForUpdate: Bool {
+        operationTask != nil || voiceInput.hasActiveWork
+    }
+
     private var canBeginOperation: Bool {
         guard operationTask == nil, !voiceInput.isBusy else {
             AppLog.write("input operation skipped: another operation is active")

@@ -16,7 +16,7 @@ fi
 
 IDENTIFIER="${RESAI_PKG_IDENTIFIER:-ai.res.resai.pkg}"
 PKG_PATH="$PKG_DIR/$APP_NAME-$VERSION.pkg"
-PKG_SCRIPTS="$ROOT_DIR/packaging/pkg-scripts"
+PKG_SCRIPTS="$ROOT_DIR/dist/pkg-scripts"
 SIGN_IDENTITY="${RESAI_INSTALLER_SIGN_IDENTITY:-}"
 
 cd "$ROOT_DIR"
@@ -28,8 +28,34 @@ elif [[ ! -d "$APP_DIR" ]]; then
   exit 1
 fi
 
-rm -rf "$PKG_ROOT" "$PKG_DIR"
-mkdir -p "$PKG_ROOT/Applications" "$PKG_DIR"
+if [[ -z "$(/usr/libexec/PlistBuddy -c 'Print :ResAIUpdateRelativePath' "$APP_DIR/Contents/Info.plist" 2>/dev/null || true)" ]]; then
+  echo "Note: $APP_BUNDLE has no auto update location; auto update is disabled in this package." >&2
+fi
+
+rm -rf "$PKG_ROOT" "$PKG_DIR" "$PKG_SCRIPTS"
+mkdir -p "$PKG_ROOT/Applications" "$PKG_DIR" "$PKG_SCRIPTS"
+cp "$ROOT_DIR/packaging/pkg-scripts/"* "$PKG_SCRIPTS/"
+
+# Hand the installed app to the console user so the in-app updater can replace it.
+# Without a logged-in user (e.g. remote install) ownership is left as installed.
+cat > "$PKG_SCRIPTS/postinstall" <<'POSTINSTALL'
+#!/bin/sh
+set -u
+
+TARGET="${3:-/}"
+APP="${TARGET%/}/Applications/ResponseAi.app"
+[ -d "$APP" ] || exit 0
+
+CONSOLE_USER="$(/usr/bin/stat -f %Su /dev/console 2>/dev/null || true)"
+case "$CONSOLE_USER" in
+  ""|root|loginwindow|_mbsetupuser) exit 0 ;;
+esac
+/usr/bin/id -u "$CONSOLE_USER" >/dev/null 2>&1 || exit 0
+
+/usr/sbin/chown -R "$CONSOLE_USER" "$APP" || true
+exit 0
+POSTINSTALL
+chmod 755 "$PKG_SCRIPTS/"*
 COPYFILE_DISABLE=1 ditto --norsrc "$APP_DIR" "$PKG_ROOT/Applications/$APP_BUNDLE"
 find "$PKG_ROOT" \( -name ".DS_Store" -o -name "._*" \) -delete
 if command -v xattr >/dev/null 2>&1; then

@@ -83,6 +83,9 @@ final class VoiceInputController: ObservableObject {
 
     var isBusy: Bool { phase != .idle }
 
+    /// True while a session or a cleanup that will still edit text is in flight.
+    var hasActiveWork: Bool { isBusy || !pendingCleanups.isEmpty }
+
     var isReady: Bool {
         isSupported
             && !isBusy

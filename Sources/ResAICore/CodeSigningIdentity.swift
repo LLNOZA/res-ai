@@ -46,6 +46,19 @@ public struct CodeSigningIdentity: Equatable, Sendable {
         guard SecCodeCopyStaticCode(code, [], &staticCode) == errSecSuccess, let staticCode else {
             return .unsigned
         }
+        return identity(of: staticCode)
+    }
+
+    /// The signing identity of an app on disk, e.g. a downloaded update.
+    public static func ofBundle(at url: URL) -> CodeSigningIdentity {
+        var staticCode: SecStaticCode?
+        guard SecStaticCodeCreateWithPath(url as CFURL, [], &staticCode) == errSecSuccess, let staticCode else {
+            return .unsigned
+        }
+        return identity(of: staticCode)
+    }
+
+    private static func identity(of staticCode: SecStaticCode) -> CodeSigningIdentity {
         var information: CFDictionary?
         guard
             SecCodeCopySigningInformation(

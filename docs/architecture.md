@@ -53,6 +53,14 @@ The permission monitor polls every second for two minutes, then every 30 seconds
 
 `scripts/build_pkg.sh` creates a `/Applications` installer package, and `scripts/build_dmg.sh` creates a drag-and-drop DMG with the app bundle and an Applications symlink. `scripts/verify_release.sh` runs the local release gate: Swift tests, script checks, Node syntax, app/pkg/dmg builds, signature checks, DMG verification, and Cloud Run proxy probing. `scripts/build_release.sh` builds both artifacts and can notarize/staple the package and DMG when `RESAI_NOTARIZE=1` plus Apple notary credentials are configured.
 
+### AppUpdater
+
+Internal builds update themselves from a synced cloud-storage folder; there is no update server and no Sparkle. The location is never committed: `scripts/build_app.sh` writes `RESAI_UPDATE_CLOUDSTORAGE_PREFIX` and `RESAI_UPDATE_RELATIVE_PATH` into the built bundle's Info.plist as `ResAIUpdateCloudStoragePrefix` and `ResAIUpdateRelativePath` before signing. Without them, or when the running app is not a team-signed `.app`, updates are disabled and the reason is logged.
+
+One minute after launch, every six hours, and from the menu's 「アップデートを確認」, the updater lists `~/Library/CloudStorage` entries starting with the prefix, reads `<entry>/<relative path>/ResponseAi-<major>.<minor>.<patch>.dmg`, and picks the highest version above `CFBundleShortVersionString` (`ResAICore/AppUpdate.swift` holds the parsing, selection, verification and install policy). The DMG is copied to a temporary folder off the main thread, mounted read-only with `hdiutil`, and the app inside is copied out and checked: `codesign --verify --deep --strict`, the same team ID as the running app (ad-hoc refused), the same bundle id, and a version equal to the file name and newer than the current one. The verified copy is placed next to the running bundle under a temporary name and swapped in by rename (the old bundle is restored if the swap fails). Installation waits while recording, dictation, a pending cleanup, or a shortcut operation runs; the app then relaunches through a small `/bin/sh` that waits for this process to exit.
+
+If the bundle or any folder inside it is not writable (a PKG install owned by root), nothing is replaced: the menu shows that administrator rights are needed and reveals that version's PKG in Finder. The PKG's postinstall gives `/Applications/ResponseAi.app` to the console user so later updates can be applied in place. The first launch of a newer version logs the upgrade and shows 「<版> に更新しました」 once.
+
 ### AccessibilityReader
 
 Uses `AXUIElement` to inspect the focused element and foreground window. The initial context heuristic is intentionally simple:

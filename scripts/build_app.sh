@@ -55,6 +55,28 @@ mkdir -p "$MACOS_DIR" "$RESOURCES_DIR"
 
 cp "$EXECUTABLE" "$MACOS_DIR/$APP_NAME"
 cp "$ROOT_DIR/packaging/Info.plist" "$CONTENTS_DIR/Info.plist"
+
+# The internal installer folder is never committed. It is embedded into the built
+# bundle only (before signing, since editing Info.plist breaks the signature).
+UPDATE_PREFIX="${RESAI_UPDATE_CLOUDSTORAGE_PREFIX:-}"
+UPDATE_RELATIVE_PATH="${RESAI_UPDATE_RELATIVE_PATH:-}"
+if [[ -n "$UPDATE_PREFIX" && -n "$UPDATE_RELATIVE_PATH" ]]; then
+  for entry in "ResAIUpdateCloudStoragePrefix:$UPDATE_PREFIX" "ResAIUpdateRelativePath:$UPDATE_RELATIVE_PATH"; do
+    key="${entry%%:*}"
+    value="${entry#*:}"
+    escaped="${value//\\/\\\\}"
+    escaped="${escaped//\"/\\\"}"
+    /usr/libexec/PlistBuddy -c "Delete :$key" "$CONTENTS_DIR/Info.plist" >/dev/null 2>&1 || true
+    /usr/libexec/PlistBuddy -c "Add :$key string \"$escaped\"" "$CONTENTS_DIR/Info.plist"
+    if [[ "$(/usr/libexec/PlistBuddy -c "Print :$key" "$CONTENTS_DIR/Info.plist")" != "$value" ]]; then
+      echo "Failed to embed $key into Info.plist exactly." >&2
+      exit 1
+    fi
+  done
+  echo "Auto update location embedded." >&2
+else
+  echo "RESAI_UPDATE_CLOUDSTORAGE_PREFIX / RESAI_UPDATE_RELATIVE_PATH not set; auto update is disabled in this build." >&2
+fi
 if [[ -f "$ROOT_DIR/packaging/assets/ResponseAi.icns" ]]; then
   cp "$ROOT_DIR/packaging/assets/ResponseAi.icns" "$RESOURCES_DIR/ResponseAi.icns"
 fi

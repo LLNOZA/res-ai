@@ -51,6 +51,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     private var didWarnMenuBarIconHidden = false
     private var showingFloatingButtonForNotch = false
     private var diagnosticsRecorder: MetricKitDiagnosticsRecorder?
+    private var updater: AppUpdater?
+    private var updateStatusMenuItem: NSMenuItem?
 
     private var currentHotKeyManagers: [(String, GlobalHotKeyManager?)] {
         [
@@ -125,6 +127,54 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         startKeyLivenessMonitor()
         startHotKeyWatchdog()
         secureInputWasActive = GlobalHotKeyManager.isSecureInputActive
+        startUpdater()
+    }
+
+    private func startUpdater() {
+        let updater = AppUpdater(
+            configuration: AppUpdater.configuration(
+                infoDictionary: Bundle.main.infoDictionary,
+                bundleURL: Bundle.main.bundleURL,
+                signingIdentity: controller.signingIdentity
+            ),
+            operations: LiveAppUpdateOperations(),
+            isBusy: { [weak self] in self?.controller.isBusyForUpdate ?? false }
+        )
+        updater.onNotice = { [weak hudController] message in
+            hudController?.show(message)
+        }
+        updater.onStatusChange = { [weak self] _ in
+            self?.updateUpdateStatusMenuItem()
+        }
+        self.updater = updater
+        updater.recordLaunch(version: AppVersionInfo.version, defaults: controller.environment.defaults)
+        updateUpdateStatusMenuItem()
+        updater.start()
+    }
+
+    private func updateUpdateStatusMenuItem() {
+        guard let item = updateStatusMenuItem else { return }
+        let status = updater?.status ?? .idle
+        item.title = status.menuTitle ?? ""
+        item.isHidden = status.menuTitle == nil
+        if case .requiresAdministrator(_, _?) = status {
+            item.action = #selector(revealUpdatePackage)
+            item.isEnabled = true
+        } else {
+            item.action = nil
+            item.isEnabled = false
+        }
+    }
+
+    @objc private func checkForUpdates() {
+        AppLog.write("manual update check requested")
+        Task { @MainActor [weak self] in
+            await self?.updater?.checkNow(manual: true)
+        }
+    }
+
+    @objc private func revealUpdatePackage() {
+        updater?.revealAdministratorPackage()
     }
 
     /// Logs how the previous run ended and starts saving MetricKit crash/hang reports.
@@ -364,6 +414,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 
     func applicationWillTerminate(_ notification: Notification) {
         hotKeyWatchdog?.invalidate()
+        updater?.stop()
         if let hotKeyActivity {
             ProcessInfo.processInfo.endActivity(hotKeyActivity)
             self.hotKeyActivity = nil
@@ -632,6 +683,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
             keyEquivalent: ""
         ))
         menu.addItem(NSMenuItem.separator())
+        let updateStatusItem = NSMenuItem(title: "", action: nil, keyEquivalent: "")
+        updateStatusMenuItem = updateStatusItem
+        menu.addItem(updateStatusItem)
+        menu.addItem(NSMenuItem(
+            title: "アップデートを確認",
+            action: #selector(checkForUpdates),
+            keyEquivalent: ""
+        ))
         menu.addItem(NSMenuItem(
             title: "再起動",
             action: #selector(restart),
@@ -648,10 +707,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
         }
 
         updateModeMenuState()
+        updateUpdateStatusMenuItem()
         return menu
     }
 
     func menuWillOpen(_ menu: NSMenu) {
+        updateUpdateStatusMenuItem()
         shortcutHealthMenuItem?.title = GlobalHotKeyManager.isSecureInputActive
             ? "セキュア入力中 — ショートカット停止"
             : (areShortcutsReady ? "ショートカット正常" : "ショートカット要修復")

@@ -129,6 +129,16 @@ dist/installer/ResponseAi-0.4.8.dmg
 
 `RESAI_CODESIGN_IDENTITY` is required for every build, including local ones; `scripts/build_app.sh` stops if it is unset, set to ad-hoc (`-`), or not found in the keychain. It never picks a certificate on its own. macOS matches Accessibility and Input Monitoring grants against the signing identity, so an update signed by a different certificate (another person's Apple Development certificate, or an ad-hoc signature) is treated as a different app and every user's grants stop applying, while System Settings still shows the old entry switched on. Use the same identity for every release; the script prints the team ID and designated requirement it signed with so a change is visible at build time.
 
+Internal builds can update themselves from the synced folder that holds the installers. Set both values when building; they are written only into the built bundle's Info.plist, never into the repository:
+
+```bash
+RESAI_UPDATE_CLOUDSTORAGE_PREFIX="<synced folder name prefix under ~/Library/CloudStorage>" \
+RESAI_UPDATE_RELATIVE_PATH="<path from the synced folder to the installer folder>" \
+RESAI_CODESIGN_IDENTITY="<signing identity>" ./scripts/build_pkg.sh
+```
+
+Without them the app builds normally with automatic updates disabled. Publish each release as `ResponseAi-<version>.dmg` and `ResponseAi-<version>.pkg` in that folder. The app checks a minute after launch, every six hours, and from 「アップデートを確認」 in the menu, and only installs an app signed by the same team with the same bundle id. If the installed app is not writable by the user, it asks for the PKG instead; the PKG now hands the installed app to the logged-in user so later updates apply in place. See `docs/architecture.md` (AppUpdater).
+
 For public distribution outside the Mac App Store, notarize and staple the signed artifacts:
 
 ```bash
