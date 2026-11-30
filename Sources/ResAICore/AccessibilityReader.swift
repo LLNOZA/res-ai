@@ -73,24 +73,30 @@ public final class AccessibilityReader {
         var pid: pid_t = 0
         AXUIElementGetPid(inputElement, &pid)
         let appInfo = appInfo(for: pid)
-        let appElement = AXHelpers.application(pid: pid)
-        let focusedWindow = AXHelpers.copyUIElement(kAXFocusedWindowAttribute as CFString, from: appElement)
-
-        let root = focusedWindow ?? appElement
-        let rootBox = UncheckedAXElement(root)
-        let maxDepth = maxTraversalDepth
-        let maxElements = maxCollectedElements
-        let maxMilliseconds = maxTraversalMilliseconds
-        let allLines = await withCheckedContinuation { (continuation: CheckedContinuation<[ContextLine], Never>) in
-            DispatchQueue.global(qos: .userInitiated).async {
-                continuation.resume(
+        let allLines: [ContextLine]
+        if pid == ProcessInfo.processInfo.processIdentifier {
+            // AppKit may evaluate our SwiftUI accessibility tree on the calling thread.
+            // Do not traverse our own UI from a background queue.
+            allLines = []
+        } else {
+            let appElement = AXHelpers.application(pid: pid)
+            let focusedWindow = AXHelpers.copyUIElement(kAXFocusedWindowAttribute as CFString, from: appElement)
+            let root = focusedWindow ?? appElement
+            let rootBox = UncheckedAXElement(root)
+            let maxDepth = maxTraversalDepth
+            let maxElements = maxCollectedElements
+            let maxMilliseconds = maxTraversalMilliseconds
+            allLines = await withCheckedContinuation { (continuation: CheckedContinuation<[ContextLine], Never>) in
+                DispatchQueue.global(qos: .userInitiated).async {
+                    continuation.resume(
                         returning: Self.collectContextLines(
                             root: rootBox.value,
                             maxTraversalDepth: maxDepth,
                             maxCollectedElements: maxElements,
                             maxTraversalMilliseconds: maxMilliseconds
+                        )
                     )
-                )
+                }
             }
         }
         let appTunedFilter = contextFilter.tuned(for: appInfo)

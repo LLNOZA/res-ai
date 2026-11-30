@@ -16,11 +16,17 @@ If neither a Claude API key nor the proxy is configured yet, the app uses a loca
 
 社内向けは、各自が自分の Claude API キーを設定画面（`設定 > AI接続 > Claude APIキー`）で入力します。キーは macOS のキーチェーンにだけ保存され、UserDefaults・ログ・アプリ本体には含まれません。「接続テスト」はトークンを消費しない `GET /v1/models` でキーを確認します。設定画面には現在の経路（Claude API 直接 / 中継 / プレビュー）が表示されます。
 
-経路の優先順位は 3 機能（返信生成・フォーム入力・音声入力の整え）共通です:
+ChatGPTを選択していない場合の経路の優先順位は、3 機能（返信生成・フォーム入力・音声入力の整え）共通です:
 
 1. Claude API キーが設定済み → Claude API を直接呼ぶ
 2. キー未設定で中継（Cloud Run proxy）が設定済み → 中継経由（移行期間の互換用。後日撤去予定）
 3. どちらも無い → ローカルプレビュー（音声入力は生テキストのまま。Gemini API キーがあれば従来どおり Gemini で整え）
+
+### 音声入力の整えをChatGPTプランで使う
+
+`設定 > 音声入力` の「ChatGPTで続ける」でシステムブラウザにログインし、ChatGPTプラン利用を許可します。Claude APIキーは不要です。本人アカウントが表示されたら「接続テスト」で定型文の入力・整え結果を確認してください（ChatGPTプランを実際に利用します。マイク・アクセシビリティ権限は不要）。認証済みでも、アカウントやワークスペースの利用条件・利用制限によって整えを利用できない場合があります。
+
+録音音声は送りません。「入力欄の上の文脈を整えの参考に送る」がオンなら周辺の文脈もテキストで送ります。ChatGPT選択中は音声の整えだけに利用し、失敗時は生テキストを保持します。返信生成・フォーム入力は従来の接続です。トークンと登録情報はKeychainのみで保存します。「切断」は端末のトークンを削除し、遠隔セッションの失効も試み、音声入力の整えを従来の接続に戻します。ログインをキャンセル・失敗した場合も、それまでの選択に戻ります。「再接続」は同じ登録を使い、「別のアカウントを追加」で別登録を選べます。従来の整え接続へ戻すときは「音声入力の整えにChatGPTを使う」をオフにしてください。
 
 ## Public Repository Publication Gate
 
@@ -50,10 +56,10 @@ The UI is intentionally small:
 
 ## Build And Run
 
-Build the native menu bar app:
+Build the native menu bar app. A signing identity is required (certificate name or SHA-1 hash from `security find-identity -v -p codesigning`):
 
 ```bash
-./scripts/build_app.sh
+RESAI_CODESIGN_IDENTITY="<signing identity>" ./scripts/build_app.sh
 ```
 
 Install it:
@@ -79,6 +85,10 @@ For development, the Swift Package executable still works:
 ```bash
 swift run ResponseAi
 ```
+
+To try the macOS 14/15 voice path (`SFSpeechRecognizer`) on macOS 26, launch with `RESAI_FORCE_LEGACY_SPEECH=1`.
+
+`swift test` never touches the real environment: inside an XCTest process the log goes to a per-process temporary directory instead of `~/Library/Logs/ResponseAi/`, and `AppController` / `VoiceInputController` default to an isolated `AppEnvironment` (private UserDefaults suite, in-memory Keychain, uniquely named pasteboard, a System Settings opener that opens nothing). Tests that need these pass `AppEnvironment.isolated()` and call `discard()` afterwards.
 
 ## Build Installer
 
@@ -111,13 +121,23 @@ Build both release artifacts:
 The generated installers are written to:
 
 ```text
-dist/installer/ResponseAi-0.4.1.pkg
-dist/installer/ResponseAi-0.4.1.dmg
+dist/installer/ResponseAi-0.4.9.pkg
+dist/installer/ResponseAi-0.4.9.dmg
 ```
 
-If a `Developer ID Application` certificate is installed, `scripts/build_app.sh` uses it for the app bundle and `scripts/build_dmg.sh` signs the DMG. If a `Developer ID Installer` certificate is installed, `scripts/build_pkg.sh` signs the installer package. Without those certificates, the scripts still build unsigned local-testing installers.
+`scripts/build_app.sh` signs the app bundle with the identity in `RESAI_CODESIGN_IDENTITY` and `scripts/build_dmg.sh` signs the DMG with it. If a `Developer ID Installer` certificate is installed, `scripts/build_pkg.sh` signs the installer package. Without those certificates, the scripts still build unsigned local-testing installers.
 
-Set `RESAI_CODESIGN_IDENTITY` explicitly for every release. Keeping the same bundle ID and signing identity across releases prevents macOS from treating an update as a different app and discarding its Accessibility or Input Monitoring grants. Development builds may select a sole installed identity automatically, but stop and require an explicit choice when multiple matching identities are installed.
+`RESAI_CODESIGN_IDENTITY` is required for every build, including local ones; `scripts/build_app.sh` stops if it is unset, set to ad-hoc (`-`), or not found in the keychain. It never picks a certificate on its own. macOS matches Accessibility and Input Monitoring grants against the signing identity, so an update signed by a different certificate (another person's Apple Development certificate, or an ad-hoc signature) is treated as a different app and every user's grants stop applying, while System Settings still shows the old entry switched on. Use the same identity for every release; the script prints the team ID and designated requirement it signed with so a change is visible at build time.
+
+Internal builds can update themselves from the synced folder that holds the installers. Set both values when building; they are written only into the built bundle's Info.plist, never into the repository:
+
+```bash
+RESAI_UPDATE_CLOUDSTORAGE_PREFIX="<synced folder name prefix under ~/Library/CloudStorage>" \
+RESAI_UPDATE_RELATIVE_PATH="<path from the synced folder to the installer folder>" \
+RESAI_CODESIGN_IDENTITY="<signing identity>" ./scripts/build_pkg.sh
+```
+
+Without them the app builds normally with automatic updates disabled. Publish each release as `ResponseAi-<version>.dmg` and `ResponseAi-<version>.pkg` in that folder. The app checks a minute after launch, every six hours, and from 「アップデートを確認」 in the menu, and only installs an app signed by the same team with the same bundle id. If the installed app is not writable by the user, it asks for the PKG instead; the PKG now hands the installed app to the logged-in user so later updates apply in place. See `docs/architecture.md` (AppUpdater).
 
 For public distribution outside the Mac App Store, notarize and staple the signed artifacts:
 
@@ -140,8 +160,8 @@ RESAI_NOTARIZE=1 \
 You can also notarize one artifact directly:
 
 ```bash
-./scripts/notarize_pkg.sh dist/installer/ResponseAi-0.4.1.pkg
-./scripts/notarize_dmg.sh dist/installer/ResponseAi-0.4.1.dmg
+./scripts/notarize_pkg.sh dist/installer/ResponseAi-0.4.9.pkg
+./scripts/notarize_dmg.sh dist/installer/ResponseAi-0.4.9.dmg
 ```
 
 On first app run, use `ResponseAi > アクセシビリティ／入力監視を開く` (or the `操作権限` button in Settings), then grant Accessibility and Input Monitoring permission to `ResponseAi`:
@@ -215,6 +235,10 @@ ResponseAi > Run Readiness Check
 ```
 
 The check shows whether Accessibility and Input Monitoring are active, whether Screen Recording is available for browser context OCR, which AI route is active, whether the Claude API key is accepted (`GET /v1/models`, no tokens used), whether the Cloud Run proxy health endpoint responds (informational only while a Claude API key is set), whether the local writing profile is enabled, whether voice input is ready, and which hotkeys are active.
+
+### 診断情報
+
+`設定 > プライバシー > 診断情報を書き出す` zips the app log, MetricKit crash/hang reports, and a summary (app/OS versions, Mac model, permission states, voice engine) onto the Desktop. MetricKit reports are saved at the next launch to `~/Library/Logs/ResponseAi/diagnostics/` as JSON with Objective-C exception messages removed. Each launch logs whether the previous run ended normally (`previous session: ...`). Typed or copied text is not included unless the debug text-preview logging toggle is on.
 
 ## AI backend config
 

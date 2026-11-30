@@ -260,6 +260,7 @@ public final class ClaudeDictationCleaner: DictationCleaning {
 }
 
 public enum DictationCleanupRoute: Equatable, Sendable {
+    case chatGPT
     case claude
     case proxy
     case gemini
@@ -269,9 +270,11 @@ public enum DictationCleanupRoute: Equatable, Sendable {
     /// is only a last fallback.
     public static func select(
         hasClaudeKey: Bool = false,
+        chatGPTSelected: Bool = false,
         proxyConfigured: Bool,
         hasGeminiKey: Bool
     ) -> DictationCleanupRoute {
+        if chatGPTSelected { return .chatGPT }
         if hasClaudeKey {
             return .claude
         }
@@ -284,14 +287,16 @@ public enum DictationCleanupRoute: Equatable, Sendable {
     public static func select(
         config: VertexAIConfig,
         hasClaudeKey: Bool = false,
+        chatGPTSelected: Bool = false,
         hasGeminiKey: Bool
     ) -> DictationCleanupRoute {
-        select(hasClaudeKey: hasClaudeKey, proxyConfigured: config.proxyURL != nil, hasGeminiKey: hasGeminiKey)
+        select(hasClaudeKey: hasClaudeKey, chatGPTSelected: chatGPTSelected, proxyConfigured: config.proxyURL != nil, hasGeminiKey: hasGeminiKey)
     }
 }
 
 public final class DictationCleanupRouter: DictationCleaning {
     public let route: DictationCleanupRoute
+    private let chatGPTCleaner: (any DictationCleaning)?
     private let claudeCleaner: (any DictationCleaning)?
     private let proxyCleaner: any DictationCleaning
     private let geminiCleaner: (any DictationCleaning)?
@@ -299,14 +304,18 @@ public final class DictationCleanupRouter: DictationCleaning {
     public init(
         config: VertexAIConfig,
         claudeCleaner: (any DictationCleaning)? = nil,
+        chatGPTSelected: Bool = false,
+        chatGPTCleaner: (any DictationCleaning)? = nil,
         proxyCleaner: any DictationCleaning,
         geminiCleaner: (any DictationCleaning)?
     ) {
         self.route = .select(
             config: config,
             hasClaudeKey: claudeCleaner != nil,
+            chatGPTSelected: chatGPTSelected,
             hasGeminiKey: geminiCleaner != nil
         )
+        self.chatGPTCleaner = chatGPTCleaner
         self.claudeCleaner = claudeCleaner
         self.proxyCleaner = proxyCleaner
         self.geminiCleaner = geminiCleaner
@@ -314,6 +323,9 @@ public final class DictationCleanupRouter: DictationCleaning {
 
     public func cleanup(_ request: DictationCleanupRequest, timeout: TimeInterval) async throws -> String {
         switch route {
+        case .chatGPT:
+            guard let chatGPTCleaner else { throw DictationCleanupError.notConfigured }
+            return try await chatGPTCleaner.cleanup(request, timeout: timeout)
         case .claude:
             guard let claudeCleaner else {
                 throw DictationCleanupError.notConfigured
